@@ -72,11 +72,21 @@ export interface ClientToolsOptions {
    *
    * - `"inline"`: the chat shows an Allow / Decline card in the reply.
    * - A function: your own UI. Resolve `{ ok: false, note }` to decline; the
-   *   agent is told the user said no.
+   *   agent is told the user said no. Resolve `"inline"` to show the chat's
+   *   own card for this call (review only some calls, the card for those).
    */
   approve?:
     | "inline"
-    | ((call: ClientToolCall) => ClientToolApproval | Promise<ClientToolApproval>);
+    | ((
+        call: ClientToolCall,
+      ) => ClientToolApproval | "inline" | Promise<ClientToolApproval | "inline">);
+  /**
+   * What the user is looking at, sent with each message for the agent: the
+   * open page, the selection, the record on screen. Any JSON value, at most
+   * 4 KB once serialised. Called at send time; a slow (over 1.5 s) or failing
+   * call is skipped rather than holding the message.
+   */
+  context?: () => unknown | Promise<unknown>;
 }
 
 /** A `write` call waiting on the inline approval card. */
@@ -94,6 +104,8 @@ export type InlineApprover = (pending: PendingApproval) => Promise<ClientToolApp
 export interface ClientHelloWire {
   host: string;
   families?: string[];
+  /** `ClientToolsOptions.context`'s value for this message. */
+  context?: unknown;
   tools: Array<{
     name: string;
     description: string;
@@ -151,6 +163,8 @@ export type ClientToolsSource =
   | undefined;
 
 export interface ClientToolRunner {
+  /** The hello plus the host's `context` (awaited, bounded), for a send. */
+  helloWithContext(): Promise<ClientHelloWire | null>;
   /** The hello for the next send: read fresh from the source each time. */
   readonly hello: ClientHelloWire | null;
   /** Handle a `client_tool_call` event. Never throws. */
@@ -228,7 +242,17 @@ export function createClientToolRunner(
               })
             : { ok: false, note: "This chat cannot show an approval card." };
         } else {
-          approval = await opts.approve(call);
+          const answer = await opts.approve(call);
+          approval =
+            answer === "inline"
+              ? inlineApprove
+                ? await inlineApprove({
+                    ...call,
+                    description: decl.description,
+                    host: opts.host ?? "custom",
+                  })
+                : { ok: false, note: "This chat cannot show an approval card." }
+              : answer;
         }
       } catch (e) {
         approval = { ok: false, note: e instanceof Error ? e.message : String(e) };
@@ -260,12 +284,44 @@ export function createClientToolRunner(
     get hello() {
       return clientHello(current());
     },
+    /** The hello plus the host's `context`, for a send. */
+    async helloWithContext(): Promise<ClientHelloWire | null> {
+      const opts = current();
+      const hello = clientHello(opts);
+      if (!hello || !opts?.context) return hello;
+      const context = await readContext(opts.context);
+      return context === undefined ? hello : { ...hello, context };
+    },
     handle,
     abortAll() {
       for (const c of running.values()) c.abort();
       running.clear();
     },
   };
+}
+
+const CONTEXT_TIMEOUT_MS = 1500;
+const CONTEXT_MAX_BYTES = 4096;
+
+/** The host's context, or `undefined` when it is slow, fails, or is too big. */
+async function readContext(fn: () => unknown | Promise<unknown>): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const value = await Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(undefined), CONTEXT_TIMEOUT_MS);
+      }),
+    ]);
+    if (value === undefined || value === null) return undefined;
+    const json = JSON.stringify(value);
+    if (json === undefined || json.length > CONTEXT_MAX_BYTES) return undefined;
+    return JSON.parse(json);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Parse a `client_tool_call` event payload; `null` when malformed. */

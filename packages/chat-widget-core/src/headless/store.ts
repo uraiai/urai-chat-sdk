@@ -857,7 +857,7 @@ export function createChatStore(deps: ChatStoreDeps): ChatStore {
         text,
         ready.map((p) => p.uploaded),
         state.vars,
-        clientTools.hello,
+        await clientTools.helloWithContext(),
       );
       if (g !== gen) return;
       consumeStream(g, threadId, sent.assistant_message_id, sent.stream_url);

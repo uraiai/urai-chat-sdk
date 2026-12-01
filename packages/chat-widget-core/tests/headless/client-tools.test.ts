@@ -159,6 +159,23 @@ describe("client tools: runner", () => {
     expect(resultsOf(t)[0]).toMatchObject({ status: "rejected", error: "not now" });
   });
 
+  it("shows the inline card for a call approve sends there", async () => {
+    const t = makeFakeTransport();
+    const handler = vi.fn(async () => "done");
+    const approve = vi.fn(async (c: { args: unknown }) =>
+      (c.args as { confirm?: string }).confirm ? ("inline" as const) : { ok: true as const },
+    );
+    const inline = vi.fn(async () => ({ ok: false as const, note: "user said no" }));
+    const runner = createClientToolRunner(openTicketTools(handler as never, { approve }), t, undefined, inline);
+    await runner.handle(call(), "t1");
+    expect(inline).not.toHaveBeenCalled();
+    expect(handler).toHaveBeenCalledOnce();
+    await runner.handle({ ...call("c2"), args: { id: "T-2", confirm: "Submit the form" } }, "t1");
+    expect(inline).toHaveBeenCalledOnce();
+    expect(inline.mock.calls[0][0]).toMatchObject({ id: "c2", host: "acme", description: "Open a ticket in the app." });
+    expect(resultsOf(t)[1]).toMatchObject({ status: "rejected", error: "user said no" });
+  });
+
   it("does not ask approve for reads", async () => {
     const t = makeFakeTransport();
     const approve = vi.fn(async () => ({ ok: false as const }));
@@ -227,6 +244,27 @@ describe("client tools: store", () => {
     await store.actions.send("hi");
     const send = transport.calls.find((c) => c.method === "sendMessage")!;
     expect(send.args[4]).toEqual(clientHello(openTicketTools()));
+  });
+
+  it("adds the host's context to the hello at send time", async () => {
+    const opts = openTicketTools(undefined, { context: async () => ({ url: "https://lu.ma/sf" }) });
+    const { store, transport } = makeStore(opts);
+    await store.actions.send("hi");
+    const send = transport.calls.find((c) => c.method === "sendMessage")!;
+    expect(send.args[4]).toEqual({ ...clientHello(opts), context: { url: "https://lu.ma/sf" } });
+  });
+
+  it("skips a context that fails or is too big", async () => {
+    for (const context of [
+      async () => { throw new Error("no tab"); },
+      () => ({ blob: "x".repeat(5000) }),
+    ]) {
+      const opts = openTicketTools(undefined, { context });
+      const { store, transport } = makeStore(opts);
+      await store.actions.send("hi");
+      const send = transport.calls.find((c) => c.method === "sendMessage")!;
+      expect(send.args[4]).toEqual(clientHello(opts));
+    }
   });
 
   it("sends no hello without client tools — the call keeps its old shape", async () => {
